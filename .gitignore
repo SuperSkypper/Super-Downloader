@@ -29,6 +29,7 @@ signing.properties
 
 # Assistant/agent workspace, not part of the app
 .agents/
+/AGENTS.md
 
 # OS
 .DS_Store
