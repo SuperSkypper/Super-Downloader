@@ -1,7 +1,6 @@
 package app.skypper.superdownloader
 
 import android.content.ContentResolver
-import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -85,7 +84,7 @@ object Downloader {
      * takes the largest one in the post.
      */
     fun pick(item: MediaItem, quality: Quality): Variant? {
-        val target = if (quality.isWhatsApp) quality.height else quality.height
+        val target = quality.height
         if (target == null) return item.variants.maxByOrNull { it.height } ?: item.variants.firstOrNull()
         val capped = item.variants.filter { it.height in 1..target }
         return capped.maxByOrNull { it.height }
@@ -103,7 +102,7 @@ object Downloader {
         isCancelled: () -> Boolean
     ): Target {
         val resolver = context.contentResolver
-        var uri = createTarget(resolver, dest, displayName, mime)
+        val uri = createTarget(resolver, dest, displayName, mime)
 
         var conn: HttpURLConnection? = null
         var written = 0L
@@ -132,23 +131,22 @@ object Downloader {
                     }
                 }
             }
+            if (isCancelled()) throw CancelledException()
+            ReplacementCommit.validateDownload(written, total)
+            if (!dest.isSet) {
+                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                if (resolver.update(uri, done, null, null) <= 0) throw IOException("could not publish the download")
+            }
         } catch (t: Throwable) {
-            runCatching { DocumentsContract.deleteDocument(resolver, uri) }
-            runCatching { resolver.delete(uri, null, null) }
+            runCatching {
+                if (dest.isSet) DocumentsContract.deleteDocument(resolver, uri)
+                else resolver.delete(uri, null, null)
+            }
             throw t
         } finally {
             conn?.disconnect()
         }
 
-        if (written == 0L) {
-            runCatching { DocumentsContract.deleteDocument(resolver, uri) }
-            throw IOException("the server returned an empty file")
-        }
-
-        if (!dest.isSet) {
-            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-            resolver.update(uri, done, null, null)
-        }
         return Target(uri, displayName, written)
     }
 
@@ -168,13 +166,12 @@ object Downloader {
                 tree,
                 DocumentsContract.getTreeDocumentId(tree)
             )
-            removeSafExisting(resolver, tree, parent, displayName)
+            // Let the provider disambiguate names. An existing download is never scratch space.
             return DocumentsContract.createDocument(resolver, parent, mime, displayName)
                 ?: throw IOException("could not create the file in the selected folder")
         }
 
         val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        removeMediaStoreExisting(resolver, collection, displayName)
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
@@ -185,53 +182,6 @@ object Downloader {
             ?: throw IOException("could not create the file in $FOLDER")
     }
 
-    private fun removeSafExisting(
-        resolver: ContentResolver,
-        tree: Uri,
-        parent: Uri,
-        displayName: String
-    ) {
-        runCatching {
-            val children = DocumentsContract.buildChildDocumentsUriUsingTree(
-                tree,
-                DocumentsContract.getDocumentId(parent)
-            )
-            resolver.query(children, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)
-                ?.use { cursor ->
-                    while (cursor.moveToNext()) {
-                        val child = DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(0))
-                        val name = runCatching {
-                            resolver.query(child, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)
-                                ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-                        }.getOrNull()
-                        if (name == displayName) {
-                            DocumentsContract.deleteDocument(resolver, child)
-                        }
-                    }
-                }
-        }
-    }
-
-    private fun removeMediaStoreExisting(
-        resolver: ContentResolver,
-        collection: Uri,
-        displayName: String
-    ) {
-        runCatching {
-            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND " +
-                "(${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?)"
-            val args = arrayOf(displayName, "$FOLDER%", "$FOLDER/%")
-            resolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), selection, args, null)
-                ?.use { cursor ->
-                    while (cursor.moveToNext()) {
-                        val id = cursor.getLong(0)
-                        resolver.delete(ContentUris.withAppendedId(collection, id), null, null)
-                    }
-                }
-        }
-    }
-
-    /** Copies the content URI contents to the cache, which is where FFmpeg reads from. */
     fun localCopy(context: Context, uri: Uri): java.io.File {
         val dir = java.io.File(context.cacheDir, "src")
         dir.mkdirs()
@@ -244,10 +194,7 @@ object Downloader {
     }
 
     /**
-     * Replaces the heavy file with the compressed one, keeping the visible name.
-     *
-     * In MediaStore the old entry is deleted and the new one inserted in
-     * Download/Agent; with SAF the compressed file overwrites the chosen document.
+     * Publish a distinct, complete replacement before deleting the source URI.
      */
     fun replaceWith(
         context: Context,
@@ -264,17 +211,26 @@ object Downloader {
             val parent = DocumentsContract.buildDocumentUriUsingTree(
                 tree, DocumentsContract.getTreeDocumentId(tree)
             )
-            runCatching { DocumentsContract.deleteDocument(resolver, target.uri) }
             val fresh = DocumentsContract.createDocument(resolver, parent, mime, name)
-                ?: throw IOException("could not recreate the compressed file")
-            resolver.openOutputStream(fresh, "w")?.use { o ->
-                compressed.inputStream().use { input -> input.copyTo(o, 64 * 1024) }
-            } ?: throw IOException("could not write the compressed file")
+                ?: throw IOException("could not create the replacement file")
+            val result = ReplacementCommit.commit(
+                original = target.uri,
+                replacement = fresh,
+                expectedBytes = compressed.length(),
+                copy = {
+                    compressed.inputStream().use { input ->
+                        resolver.openOutputStream(fresh, "w")?.use { o -> input.copyTo(o, 64 * 1024) }
+                            ?: throw IOException("could not write the compressed file")
+                    }
+                },
+                publish = { true },
+                deleteReplacement = { DocumentsContract.deleteDocument(resolver, fresh) },
+                deleteOriginal = { DocumentsContract.deleteDocument(resolver, target.uri) }
+            )
             runCatching { compressed.delete() }
-            return fresh
+            return result
         }
 
-        runCatching { resolver.delete(target.uri, null, null) }
         val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
@@ -283,13 +239,30 @@ object Downloader {
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val uri = resolver.insert(collection, values)
-            ?: throw IOException("could not recreate the compressed file")
-        resolver.openOutputStream(uri, "w")?.use { o ->
-            compressed.inputStream().use { input -> input.copyTo(o, 64 * 1024) }
-        } ?: throw IOException("could not write the compressed file")
-        resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            ?: throw IOException("could not create the replacement file")
+        val result = ReplacementCommit.commit(
+            original = target.uri,
+            replacement = uri,
+            expectedBytes = compressed.length(),
+            copy = {
+                compressed.inputStream().use { input ->
+                    resolver.openOutputStream(uri, "w")?.use { o -> input.copyTo(o, 64 * 1024) }
+                        ?: throw IOException("could not write the compressed file")
+                }
+            },
+            publish = {
+                resolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null
+                ) > 0
+            },
+            deleteReplacement = { resolver.delete(uri, null, null) },
+            deleteOriginal = { resolver.delete(target.uri, null, null) }
+        )
         runCatching { compressed.delete() }
-        return uri
+        return result
     }
 
     private const val UA =

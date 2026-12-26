@@ -41,7 +41,7 @@ import java.util.concurrent.Executors
  */
 class MainActivity : AppCompatActivity() {
 
-    private enum class Action { CANCEL, SHARE, RETRY, DOWNLOAD, IDLE }
+    private enum class Action { CANCEL, RETRY, DOWNLOAD, IDLE }
 
     private lateinit var palette: Palette
     private lateinit var prefs: Prefs
@@ -70,16 +70,14 @@ class MainActivity : AppCompatActivity() {
 
     private val ui = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
+    private val jobTracker = DownloadJobTracker()
     private val folderLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { tree -> onFolderPicked(tree) }
 
-    @Volatile private var cancelled = false
     @Volatile private var busy = false
-
     private var downloaded = ArrayList<Uri>()
-    private var thumbPath: String = ""
-    private var lastBytes: Long = 0L
+    private var downloadedMime = Downloader.MIME
     private var fromShare: Boolean = false
 
     /** Link already sent to the download. Survives Activity recreation. */
@@ -88,6 +86,13 @@ class MainActivity : AppCompatActivity() {
     private var lastUrl: String? = null
     private var action = Action.IDLE
     private var availableHeights: List<Int> = emptyList()
+
+    private data class DownloadOutcome(
+        val files: ArrayList<Uri>,
+        val thumbPath: String,
+        val lastBytes: Long,
+        val mime: String
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -142,7 +147,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        cancelled = true
+        jobTracker.cancelCurrent()
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -171,7 +176,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         lastUrl = url
-        if (busy) cancelled = true
+        jobTracker.cancelCurrent()
         if (prefs.autoQuality) start(url) else askQuality(url)
     }
 
@@ -361,7 +366,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(10), 0, dp(10), 0)
             isClickable = true
             isFocusable = true
-            setOnClickListener { folderLauncher.launch(null) }
+            contentDescription = "Download Folder: ${prefs.destLabel.ifBlank { Downloader.DEFAULT_LABEL }}"
+            setOnClickListener { folderLauncher.launch(folderPickerInitialUri()) }
         }
         destBar.addView(
             ImageView(this).apply {
@@ -372,7 +378,7 @@ class MainActivity : AppCompatActivity() {
         )
         destBar.addView(
             TextView(this).apply {
-                text = "Download Folder:"
+                text = "Download Folder"
                 setTextColor(palette.text)
                 textSize = 13f
                 maxLines = 1
@@ -549,6 +555,7 @@ class MainActivity : AppCompatActivity() {
         val label = prefs.destLabel.ifBlank { Downloader.DEFAULT_LABEL }
         folderValue.text = label
         folderValue.setTextColor(palette.text)
+        (folderValue.parent as? View)?.contentDescription = "Download Folder: $label"
     }
 
     /**
@@ -688,6 +695,7 @@ class MainActivity : AppCompatActivity() {
             val shareIcon = rowIcon(R.drawable.ic_share) {
                 shareSingle(Uri.parse(entry.uri))
             }
+            shareIcon.contentDescription = "Share downloaded file"
             if (entry.uri.isBlank()) {
                 shareIcon.alpha = 0.35f
                 shareIcon.isEnabled = false
@@ -744,12 +752,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun shareSingle(uri: Uri) {
         if (uri.toString().isBlank()) return
+        val descriptor = ShareMedia.describe(
+            resolverMime = runCatching { contentResolver.getType(uri) }.getOrNull(),
+            fileName = uri.lastPathSegment
+        )
         val send = Intent(Intent.ACTION_SEND).apply {
-            type = Downloader.MIME
+            type = descriptor.mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        runCatching { startActivity(Intent.createChooser(send, "Share Video")) }
+        runCatching { startActivity(Intent.createChooser(send, descriptor.chooserTitle)) }
     }
 
     private fun onQualityPicked() {
@@ -779,9 +791,13 @@ class MainActivity : AppCompatActivity() {
         lastUrl = url
         handledUrl = url
         busy = true
-        cancelled = false
+        val job = jobTracker.begin(url)
         downloaded = ArrayList()
+        availableHeights = emptyList()
+        paintChips()
         val quality = prefs.qualityFor(fromShare)
+        val sourceMime = Downloader.MIME
+        val resultMime = if (quality.isAudioOnly) Downloader.MIME_AUDIO else Downloader.MIME
         progressBar.progress = 0f
         statusView.text = "Downloading"
         statusView.setTextColor(palette.text)
@@ -793,91 +809,106 @@ class MainActivity : AppCompatActivity() {
             try {
                 val items = Resolver.resolve(url)
                 if (items.isEmpty()) throw ResolveException("This post has no video to download.")
-                availableHeights = items.flatMap { item -> item.variants.map { it.height } }
+                val jobHeights = items.flatMap { item -> item.variants.map { it.height } }
                     .filter { it > 0 }.distinct().sortedDescending()
-                post { paintChips() }
+                post {
+                    if (!jobTracker.isCurrent(job)) return@post
+                    availableHeights = jobHeights
+                    paintChips()
+                }
 
                 val taken = mutableSetOf<String>()
+                val jobFiles = ArrayList<Uri>()
+                var jobLastBytes = 0L
                 val heading = "Downloading"
                 post {
+                    if (!jobTracker.isCurrent(job)) return@post
                     statusView.text = heading
                     setDetail("Connecting…")
                 }
-                items.forEachIndexed { index, item ->
-                    if (cancelled) throw CancelledException()
+                items.forEach { item ->
+                    if (job.cancelled) throw CancelledException()
                     val variant = Downloader.pick(item, quality)
                         ?: throw ResolveException("No resolution available for this post.")
-                    val name = Downloader.fileName(item, quality, taken)
-                    if (items.size > 1) {
-
-                    }
-                    val mime = if (quality.isAudioOnly) Downloader.MIME_AUDIO else Downloader.MIME
+                    val pickedName = Downloader.fileName(item, quality, taken)
+                    // The source is always an MP4, including before Audio Only extraction.
+                    val name = if (quality.isAudioOnly) {
+                        pickedName.removeSuffix(".m4a") + ".mp4"
+                    } else pickedName
                     val target = Downloader.download(
                         context = this,
                         variant = variant,
                         displayName = name,
-                        mime = mime,
+                        mime = sourceMime,
                         dest = dest(),
-                        onProgress = { bytes, total -> progress(bytes, total) },
-                        isCancelled = { cancelled }
+                        onProgress = { bytes, total -> progress(job, bytes, total) },
+                        isCancelled = { job.cancelled }
                     )
                     if (variant.height in 1 until 720) {
-                        post { setDetail("This post only has up to ${variant.height}p.") }
+                        post {
+                            if (jobTracker.isCurrent(job)) setDetail("This post only has up to ${variant.height}p.")
+                        }
                     }
 
                     var finalUri = target.uri
                     if (quality.isAudioOnly) {
                         post {
+                            if (!jobTracker.isCurrent(job)) return@post
                             statusView.text = "Compressing"
                             setDetail("Extracting the audio…")
                         }
-                        finalUri = toAudioOnly(target)
+                        finalUri = toAudioOnly(target, job)
                     }
                     if (quality.isWhatsApp && Transcode.shouldCompress(target.bytes)) {
                         post {
+                            if (!jobTracker.isCurrent(job)) return@post
                             statusView.text = "Compressing"
                             statusView.setTextColor(palette.text)
                             progressBar.progress = 0f
                             setDetail("${size(target.bytes)} is over the ${Transcode.WHATSAPP_LIMIT / 1_000_000} MB limit, reducing…")
                         }
                         compressStart = System.currentTimeMillis()
-                        finalUri = transcodeForWhatsApp(target)
+                        finalUri = transcodeForWhatsApp(target, job)
                     }
-                    lastBytes = runCatching {
+                    if (job.cancelled) throw CancelledException()
+                    jobLastBytes = runCatching {
                         contentResolver.openAssetFileDescriptor(finalUri, "r")?.use { it.length }
                     }.getOrNull()?.takeIf { it > 0 } ?: target.bytes
-                    downloaded.add(finalUri)
+                    if (job.cancelled) throw CancelledException()
+                    jobFiles.add(finalUri)
                 }
 
                 // Thumbnail of the first frame: it is what identifies the video in
                 // the History. Made here (off the UI) and not on every render.
-                thumbPath = downloaded.firstOrNull()
+                val jobThumbPath = jobFiles.firstOrNull()
                     ?.let { Thumbs.make(this, it) }
                     .orEmpty()
-                finished()
+                if (job.cancelled) throw CancelledException()
+                finished(job, DownloadOutcome(jobFiles, jobThumbPath, jobLastBytes, resultMime))
             } catch (e: CancelledException) {
                 post {
-                    busy = false
-                    statusView.text = "Waiting For Download"
-                    statusView.setTextColor(palette.text)
-                    setDetail("Nothing was saved.")
-                    progressBar.progress = 0f
-                    setAction(Action.RETRY, "Try Again")
+                    if (!jobTracker.finish(job)) return@post
+                    showCancelledState()
                 }
             } catch (t: Throwable) {
-                post { failed(t.message ?: t.javaClass.simpleName) }
+                post {
+                    if (!jobTracker.finish(job)) return@post
+                    if (job.cancelled) showCancelledState()
+                    else failed(t.message ?: t.javaClass.simpleName)
+                }
             }
         }
     }
 
     /** Manual mode: the link waits until the user picks the quality. */
     private fun askQuality(url: String) {
+        val job = jobTracker.begin(url)
         busy = false
-        cancelled = false
+        availableHeights = emptyList()
+        paintChips()
         progressBar.progress = 0f
         statusView.text = "Waiting For Download"
         statusView.setTextColor(palette.text)
-        val chosen = prefs.effectiveQuality()
         setDetail("")
         setAction(Action.DOWNLOAD, "Download")
 
@@ -889,9 +920,13 @@ class MainActivity : AppCompatActivity() {
                 ?.distinct()
                 ?.sortedDescending()
                 .orEmpty()
-            if (heights.isNotEmpty()) {
-                availableHeights = heights
-                post { paintChips() }
+            post {
+                if (!jobTracker.isCurrent(job)) return@post
+                if (heights.isNotEmpty()) {
+                    availableHeights = heights
+                    paintChips()
+                }
+                jobTracker.finish(job)
             }
         }
     }
@@ -928,8 +963,9 @@ class MainActivity : AppCompatActivity() {
         if (prefs.destTree.isBlank()) Dest.NONE else Dest(prefs.destTree, prefs.destLabel)
 
 
-    private fun progress(bytes: Long, total: Long) {
+    private fun progress(job: DownloadJob, bytes: Long, total: Long) {
         post {
+            if (!jobTracker.isCurrent(job)) return@post
             if (total > 0) {
                 val percent = (bytes * 1000 / total).toInt().coerceIn(0, 1000)
                 progressBar.progress = percent / 1000f
@@ -943,11 +979,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun finished() {
-        lastUrl?.let {
-            prefs.pushHistory(it, downloaded.firstOrNull()?.toString().orEmpty(), thumbPath)
-        }
+    private fun finished(job: DownloadJob, outcome: DownloadOutcome) {
+        if (!jobTracker.isCurrent(job)) return
         post {
+            if (!jobTracker.isCurrent(job)) return@post
+            if (!jobTracker.finish(job)) return@post
+            downloaded = ArrayList(outcome.files)
+            downloadedMime = outcome.mime
+            prefs.pushHistory(job.url, downloaded.firstOrNull()?.toString().orEmpty(), outcome.thumbPath)
             busy = false
             renderHistory()
             progressBar.progress = 1f
@@ -956,7 +995,7 @@ class MainActivity : AppCompatActivity() {
             val total = downloaded.size
             setDetail(
                 "$total ${if (total > 1) "files" else "file"} • " +
-                    "${size(lastBytes)} • ${prefs.destLabel.ifBlank { Downloader.DEFAULT_LABEL }}"
+                    "${size(outcome.lastBytes)} • ${prefs.destLabel.ifBlank { Downloader.DEFAULT_LABEL }}"
             )
             showShareButton()
             // Done has nothing to cancel: the footer button goes back to
@@ -966,7 +1005,7 @@ class MainActivity : AppCompatActivity() {
             // a share (the user was already sharing something, so the next step
             // is the same gesture). A link pasted on the screen opens nothing:
             // there the share is a choice, and the Share button stays available.
-            if (fromShare) share()
+            if (fromShare && !job.cancelled) share()
         }
     }
 
@@ -979,17 +1018,27 @@ class MainActivity : AppCompatActivity() {
         setAction(Action.RETRY, "Try Again")
     }
 
+    private fun showCancelledState() {
+        busy = false
+        statusView.text = "Waiting For Download"
+        statusView.setTextColor(palette.text)
+        setDetail("Download cancelled. Completed files were kept.")
+        progressBar.progress = 0f
+        setAction(Action.RETRY, "Try Again")
+    }
+
     // ----------------------------------------------------------- transcode
 
     /**
      * Replaces the downloaded MP4 with the extracted M4A. The video leaves the disk: the preset is
      * "audio only", keeping both files would fill the folder.
      */
-    private fun toAudioOnly(target: Downloader.Target): Uri {
+    private fun toAudioOnly(target: Downloader.Target, job: DownloadJob): Uri {
         val local = Downloader.localCopy(this, target.uri)
         val result = try {
             Transcode.extractAudio(this, local) { fraction ->
                 post {
+                    if (!jobTracker.isCurrent(job)) return@post
                     progressBar.progress = fraction
                     setDetail("Extracting the audio… ${(fraction * 100).toInt()}%")
                 }
@@ -997,16 +1046,20 @@ class MainActivity : AppCompatActivity() {
         } finally {
             runCatching { local.delete() }
         }
+        if (job.cancelled) {
+            runCatching { result.file.delete() }
+            throw CancelledException()
+        }
         val audioTarget = target.copy(name = target.name.substringBeforeLast('.') + ".m4a")
         val uri = Downloader.replaceWith(this, audioTarget, result.file, dest(),
             mime = Downloader.MIME_AUDIO)
         post {
-            setDetail("${size(result.bytes)} of audio")
+            if (jobTracker.isCurrent(job)) setDetail("${size(result.bytes)} of audio")
         }
         return uri
     }
 
-    private fun transcodeForWhatsApp(target: Downloader.Target): Uri {
+    private fun transcodeForWhatsApp(target: Downloader.Target, job: DownloadJob): Uri {
         // Duration and short side come from the FILE, not from the post model.
         val probe = Downloader.probe(this, target.uri)
         val seconds = ((probe?.durationMs ?: 0L) / 1000).coerceAtLeast(1)
@@ -1023,6 +1076,7 @@ class MainActivity : AppCompatActivity() {
                 // processes: without it the block said "Compressing" with the bar
                 // stuck at 100% and nothing indicated progress.
                 post {
+                    if (!jobTracker.isCurrent(job)) return@post
                     progressBar.progress = fraction
                     // The title already says "Compressing": the line below shows only the
                     // progress, without repeating the word.
@@ -1042,15 +1096,21 @@ class MainActivity : AppCompatActivity() {
         } finally {
             runCatching { local.delete() }
         }
+        if (job.cancelled) {
+            runCatching { result.file.delete() }
+            throw CancelledException()
+        }
         // If the "compression" reduced nothing, the original file stays: swapping
         // for a larger one would only waste space and lose quality for free.
         if (result.bytes >= target.bytes) {
-            post { setDetail("${size(target.bytes)} already fits, nothing to reduce") }
+            post {
+                if (jobTracker.isCurrent(job)) setDetail("${size(target.bytes)} already fits, nothing to reduce")
+            }
             return target.uri
         }
         val uri = Downloader.replaceWith(this, target, result.file, dest())
         post {
-            setDetail("${size(result.bytes)} after compressing for WhatsApp")
+            if (jobTracker.isCurrent(job)) setDetail("${size(result.bytes)} after compressing for WhatsApp")
         }
         return uri
     }
@@ -1059,19 +1119,35 @@ class MainActivity : AppCompatActivity() {
 
     private fun share() {
         if (downloaded.isEmpty()) return
+        val descriptor = ShareMedia.describe(downloadedMime, downloaded.firstOrNull()?.lastPathSegment)
         val send = if (downloaded.size > 1) {
             Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                type = Downloader.MIME
+                type = descriptor.mimeType
                 putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(downloaded))
             }
         } else {
             Intent(Intent.ACTION_SEND).apply {
-                type = Downloader.MIME
+                type = descriptor.mimeType
                 putExtra(Intent.EXTRA_STREAM, downloaded.first())
             }
         }
         send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        startActivity(Intent.createChooser(send, "Share Video"))
+        startActivity(Intent.createChooser(send, descriptor.chooserTitle))
+    }
+
+    private fun folderPickerInitialUri(): Uri? {
+        val tree = prefs.destTree.takeIf { it.isNotBlank() }?.let { Uri.parse(it) } ?: return null
+        if (!DocumentsContract.isTreeUri(tree)) return null
+        val permission = contentResolver.persistedUriPermissions.any {
+            it.uri == tree && it.isReadPermission && it.isWritePermission
+        }
+        if (!permission) return null
+        return runCatching {
+            DocumentsContract.buildDocumentUriUsingTree(
+                tree,
+                DocumentsContract.getTreeDocumentId(tree)
+            )
+        }.getOrNull()
     }
 
     // ------------------------------------------------------------ SAF folder
@@ -1083,6 +1159,9 @@ class MainActivity : AppCompatActivity() {
                 tree,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             )
+        }.onFailure {
+            setDetail("Could not keep access to this folder. Select it again or choose another folder.")
+            return
         }
         val label = labelFor(tree)
         prefs.saveDest(tree.toString(), label)
@@ -1094,12 +1173,7 @@ class MainActivity : AppCompatActivity() {
         val treeId = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull().orEmpty()
         val tail = treeId.substringAfter(':').substringAfterLast('/')
         if (tail.isNotBlank()) return tail
-        return runCatching {
-            contentResolver.query(
-                DocumentsContract.buildDocumentUriUsingTree(tree, treeId),
-                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null
-            )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-        }.getOrNull().orEmpty().ifBlank { "Selected Folder" }
+        return "Selected Folder"
     }
 
     // --------------------------------------------------------- design pieces
@@ -1193,7 +1267,7 @@ class MainActivity : AppCompatActivity() {
     private fun setAction(kind: Action, label: String) {
         action = kind
         // The button is always visible: idle it IS the "Download", which reads the link
-        // from the field; in the other states it becomes Cancel / Share Again / Try Again.
+        // from the field; while a task runs it becomes Cancel, and on failure Try Again.
         actionButton.visibility = View.VISIBLE
         actionButton.text = label
         actionButton.alpha = 1f
@@ -1216,14 +1290,9 @@ class MainActivity : AppCompatActivity() {
                 if (typed != null) start(typed) else idle()
             }
             Action.CANCEL -> {
-                cancelled = true
+                jobTracker.cancelCurrent()
                 statusView.text = "Cancelling"
                 setDetail("stopping the download…")
-            }
-            Action.SHARE -> {
-                share()
-                idle()
-                hideShareButton()
             }
             Action.RETRY -> lastUrl?.let { handle(it, fromShare) } ?: idle()
             Action.IDLE -> {
